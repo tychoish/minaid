@@ -490,6 +490,7 @@
 
 (ert-deftest minaid-test/tempel-key-legend-lifecycle ()
   "Show the field map while a template is active and stop after it ends."
+  (require 'tempel)
   (with-temp-buffer
     (let ((minaid-mode t)
           (which-key-mode t)
@@ -519,6 +520,7 @@
 
 (ert-deftest minaid-test/eglot-prefers-tempel-bounds ()
   "Use Tempel's start when it differs from Eglot's start."
+  (require 'tempel)
   (with-temp-buffer
     (insert "x.fo")
     (cl-letf (((symbol-function 'eglot-completion-at-point)
@@ -532,6 +534,7 @@
 
 (ert-deftest minaid-test/eglot-offers-and-expands-tempel-candidates ()
   "Combine exclusive Eglot candidates with expandable Tempel templates."
+  (require 'tempel)
   (with-temp-buffer
     (insert "fo")
     (cl-letf (((symbol-function 'eglot-completion-at-point)
