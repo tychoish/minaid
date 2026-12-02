@@ -306,7 +306,8 @@
   "Test that `minaid-load-abbrev-files' caches and reads definitions."
   (let* ((tmp-dir (make-temp-file "minaid-abbrev-" t))
          (abbrev-file (file-name-concat tmp-dir "test-abbrev.el"))
-         (minaid-abbrev-files-cache (make-hash-table :test #'equal)))
+         (minaid-abbrev-files-cache (make-hash-table :test #'equal))
+         (minaid--abbrev-dir-mtime-cache (make-hash-table :test #'equal)))
     (unwind-protect
         (progn
           (with-temp-file abbrev-file
@@ -316,6 +317,50 @@
           (should (map-contains-key minaid-abbrev-files-cache abbrev-file))
           (should-not (minaid-should-read-abbrev-file-p abbrev-file)))
       (delete-directory tmp-dir t))))
+
+(ert-deftest minaid-test/enable-defers-abbrev-files ()
+  "Enabling `minaid-mode' defers abbrev directory reads until `abbrev-mode'."
+  (let* ((tmp-dir (make-temp-file "minaid-abbrev-defer-" t))
+         (abbrev-file (file-name-concat tmp-dir "test-abbrev.el"))
+         (minaid-abbrev-directory tmp-dir)
+         (minaid-abbrev-files-cache (make-hash-table :test #'equal))
+         (minaid--abbrev-dir-mtime-cache (make-hash-table :test #'equal))
+         (read-count 0)
+         (was-enabled (bound-and-true-p minaid-mode)))
+    (unwind-protect
+        (progn
+          (with-temp-file abbrev-file
+            (insert ";; test abbrev\n"))
+          (when was-enabled (minaid-mode -1))
+          (cl-letf (((symbol-function 'read-abbrev-file)
+                     (lambda (&rest _) (cl-incf read-count))))
+            (minaid-mode 1)
+            (should (= read-count 0))
+            (should (advice-member-p #'minaid--before-cape-abbrev 'cape-abbrev))
+            (with-temp-buffer
+              (abbrev-mode 1)
+              (should (= read-count 1)))
+            (with-temp-buffer
+              (abbrev-mode 1)
+              (should (= read-count 1)))))
+      (minaid-mode -1)
+      (when was-enabled (minaid-mode 1))
+      (delete-directory tmp-dir t))))
+
+(ert-deftest minaid-test/dabbrev-deferred-until-use ()
+  "When `dabbrev' is unloaded, `minaid--configure-dabbrev' installs advice."
+  (let ((minaid--saved-dabbrev-settings nil))
+    (cl-letf (((symbol-function 'featurep)
+               (lambda (feat &optional _sub)
+                 (not (eq feat 'dabbrev)))))
+      (unwind-protect
+          (progn
+            (minaid--configure-dabbrev)
+            (should (advice-member-p #'minaid--before-dabbrev 'dabbrev-expand))
+            (should (advice-member-p #'minaid--before-dabbrev 'dabbrev-completion))
+            (should (advice-member-p #'minaid--before-dabbrev 'cape-dabbrev)))
+        (minaid--restore-dabbrev)
+        (should-not (advice-member-p #'minaid--before-dabbrev 'dabbrev-expand))))))
 
 (ert-deftest minaid-test/minaid-cape-capf-wrapper ()
   "Test that minaid-cape-capf-wrapper wraps the inner function cleanly without macro expansion."

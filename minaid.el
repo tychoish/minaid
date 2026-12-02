@@ -34,10 +34,7 @@
 (require 'vertico)
 (require 'vertico-multiform)
 (require 'marginalia)
-(require 'orderless)
 (require 'corfu)
-(require 'cape)
-(require 'tempel)
 
 ;; Autoload on-demand grepx commands
 (autoload 'grepx-live "grepx" nil t)
@@ -77,6 +74,39 @@
 (declare-function corfu-quick-jump "corfu-quick")
 (declare-function corfu-quick-complete "corfu-quick")
 (declare-function corfu-quick-insert "corfu-quick")
+(autoload 'corfu-history-mode "corfu-history" nil t)
+(autoload 'corfu-indexed-mode "corfu-indexed" nil t)
+(autoload 'corfu-popupinfo-mode "corfu-popupinfo" nil t)
+(declare-function cape-capf-inside-comment "cape")
+(declare-function cape-capf-inside-string "cape")
+(declare-function cape-capf-inside-code "cape")
+(declare-function cape-capf-prefix-length "cape")
+(declare-function cape-capf-super "cape")
+(declare-function cape-capf-buster "cape")
+(declare-function cape-dict "cape")
+(declare-function cape-file "cape")
+(declare-function cape-dabbrev "cape")
+(declare-function cape-elisp-symbol "cape")
+(declare-function cape-elisp-block "cape")
+(declare-function cape-abbrev "cape")
+(declare-function cape-line "cape")
+(declare-function cape-history "cape")
+(declare-function cape-tex "cape-char")
+(declare-function cape-rfc1345 "cape-char")
+(declare-function cape-sgml "cape-char")
+(declare-function cape-emoji "cape-char")
+(declare-function cape-keyword "cape-keyword")
+(declare-function tempel-insert "tempel")
+(declare-function tempel-complete "tempel")
+(declare-function tempel-expand "tempel")
+(declare-function tempel-next "tempel")
+(declare-function tempel-previous "tempel")
+(declare-function tempel-done "tempel")
+(declare-function dabbrev-expand "dabbrev")
+(declare-function dabbrev-completion "dabbrev")
+(defvar cape-dict-file)
+(defvar tempel-path)
+(defvar orderless-matching-styles)
 (defvar corfu-popupinfo-delay)
 (defvar corfu-indexed-start)
 (declare-function project-current "project")
@@ -105,11 +135,19 @@
 (defvar corfu-auto-delay)
 (defvar eglot--managed-mode)
 
-(cl-defmethod nerd-icons-completion-get-icon :around (candidate (_category (eql buffer)))
-  "Skip icon lookup when CANDIDATE names a killed buffer."
-  (if (buffer-live-p (get-buffer candidate))
-      (cl-call-next-method)
-    ""))
+(defun minaid--install-nerd-icons-completion-advice (&rest _)
+  "Install buffer liveness guard on `nerd-icons-completion-get-icon'."
+  (when (featurep 'nerd-icons-completion)
+    (remove-hook 'after-load-functions #'minaid--install-nerd-icons-completion-advice)
+    (cl-defmethod nerd-icons-completion-get-icon :around (candidate (_category (eql buffer)))
+      "Skip icon lookup when CANDIDATE names a killed buffer."
+      (if (buffer-live-p (get-buffer candidate))
+          (cl-call-next-method)
+        ""))))
+
+(if (featurep 'nerd-icons-completion)
+    (minaid--install-nerd-icons-completion-advice)
+  (add-hook 'after-load-functions #'minaid--install-nerd-icons-completion-advice))
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 ;;; Customization
@@ -367,12 +405,23 @@ Non-nil only while `minaid-mode' owns the minibuffer bindings.")
   "Wrap INNER Capf using Cape WRAPPER function without defining synthetic symbols."
   (funcall wrapper inner))
 
+(defvar minaid--dictionary-cache nil
+  "Cached `(KEY . AVAILABLE-P)' pair for `minaid--dictionary-available-p'.")
+
 (defun minaid--dictionary-available-p ()
   "Return non-nil when Cape's dictionary can be used."
-  (and (boundp 'cape-dict-file)
-       (or (functionp cape-dict-file)
-           (and (stringp cape-dict-file) (file-exists-p cape-dict-file))
-           (and (listp cape-dict-file) (seq-some #'file-exists-p cape-dict-file)))))
+  (let* ((bound (boundp 'cape-dict-file))
+         (dict (if bound cape-dict-file "/usr/share/dict/words"))
+         (key (cons bound dict)))
+    (if (and minaid--dictionary-cache
+             (equal key (car minaid--dictionary-cache)))
+        (cdr minaid--dictionary-cache)
+      (let ((avail (and dict
+                        (or (functionp dict)
+                            (and (stringp dict) (file-exists-p dict))
+                            (and (listp dict) (seq-some #'file-exists-p dict))))))
+        (setq minaid--dictionary-cache (cons key avail))
+        avail))))
 
 (defun minaid--word-capfs ()
   "Return available word completion backends wrapped for comments and strings."
@@ -716,9 +765,8 @@ Prefers Projectile root, falling back to `project.el' and `default-directory'."
 (defvar minaid--saved-dabbrev-settings nil
   "Saved dabbrev ignore lists before enabling `minaid-mode'.")
 
-(defun minaid--configure-dabbrev ()
-  "Configure Dabbrev buffer and mode ignore filters."
-  (require 'dabbrev)
+(defun minaid--apply-dabbrev-settings ()
+  "Apply `minaid' ignore lists to loaded `dabbrev' variables."
   (unless minaid--saved-dabbrev-settings
     (setq minaid--saved-dabbrev-settings
           (list (copy-sequence dabbrev-ignored-buffer-regexps)
@@ -728,8 +776,27 @@ Prefers Projectile root, falling back to `project.el' and `default-directory'."
     (dolist (mode minaid-dabbrev-ignored-buffer-modes)
       (add-to-list 'dabbrev-ignored-buffer-modes mode))))
 
+(defun minaid--before-dabbrev (&rest _)
+  "Lazily configure `dabbrev' before its first use and unhook."
+  (require 'dabbrev)
+  (minaid--apply-dabbrev-settings)
+  (advice-remove 'dabbrev-expand #'minaid--before-dabbrev)
+  (advice-remove 'dabbrev-completion #'minaid--before-dabbrev)
+  (advice-remove 'cape-dabbrev #'minaid--before-dabbrev))
+
+(defun minaid--configure-dabbrev ()
+  "Configure Dabbrev buffer and mode ignore filters, deferring until use."
+  (if (featurep 'dabbrev)
+      (minaid--apply-dabbrev-settings)
+    (advice-add 'dabbrev-expand :before #'minaid--before-dabbrev)
+    (advice-add 'dabbrev-completion :before #'minaid--before-dabbrev)
+    (advice-add 'cape-dabbrev :before #'minaid--before-dabbrev)))
+
 (defun minaid--restore-dabbrev ()
   "Restore Dabbrev buffer and mode ignore filters."
+  (advice-remove 'dabbrev-expand #'minaid--before-dabbrev)
+  (advice-remove 'dabbrev-completion #'minaid--before-dabbrev)
+  (advice-remove 'cape-dabbrev #'minaid--before-dabbrev)
   (when minaid--saved-dabbrev-settings
     (setq dabbrev-ignored-buffer-regexps (nth 0 minaid--saved-dabbrev-settings))
     (setq dabbrev-ignored-buffer-modes (nth 1 minaid--saved-dabbrev-settings))
@@ -737,6 +804,9 @@ Prefers Projectile root, falling back to `project.el' and `default-directory'."
 
 (defvar minaid-abbrev-files-cache (make-hash-table :test #'equal)
   "Cache mapping file paths to modification times to avoid redundant loading.")
+
+(defvar minaid--abbrev-dir-mtime-cache (make-hash-table :test #'equal)
+  "Cache mapping abbrev directories to last scanned modification time.")
 
 (defun minaid-should-read-abbrev-file-p (path)
   "Return non-nil if abbrev file at PATH needs to be (re-)loaded."
@@ -750,8 +820,14 @@ Prefers Projectile root, falling back to `project.el' and `default-directory'."
   "Load all abbrev definitions from DIRECTORY (`minaid-abbrev-directory').
 Only loads files whose modification time is newer than cache."
   (interactive)
-  (let ((dir (or directory minaid-abbrev-directory)))
-    (when (and dir (file-directory-p dir))
+  (let* ((dir (or directory minaid-abbrev-directory))
+         (attrs (and dir (file-attributes dir)))
+         (dir-mtime (and attrs (file-attribute-modification-time attrs)))
+         (cached-mtime (and dir (map-elt minaid--abbrev-dir-mtime-cache dir))))
+    (when (and dir attrs (file-directory-p dir)
+               (or (called-interactively-p 'any)
+                   (not cached-mtime)
+                   (time-less-p cached-mtime dir-mtime)))
       (thread-last
         (directory-files dir t "\\.el\\(?:\\.gz\\)?\\'" :nosort)
         (seq-filter #'minaid-should-read-abbrev-file-p)
@@ -760,9 +836,15 @@ Only loads files whose modification time is newer than cache."
                      (read-abbrev-file path quietly)
                      path)))
         (mapc (lambda (it)
-                (when-let* ((attrs (file-attributes it)))
+                (when-let* ((fattrs (file-attributes it)))
                   (setf (map-elt minaid-abbrev-files-cache it)
-                        (file-attribute-modification-time attrs)))))))))
+                        (file-attribute-modification-time fattrs))))))
+      (setf (map-elt minaid--abbrev-dir-mtime-cache dir) dir-mtime))))
+
+(defun minaid--before-cape-abbrev (&rest _)
+  "Load abbrev files on first `cape-abbrev' invocation and unhook."
+  (minaid-load-abbrev-files)
+  (advice-remove 'cape-abbrev #'minaid--before-cape-abbrev))
 
 (defun minaid--kill-transform-reject-empty (string)
   "Transform STRING for `kill-transform-function', rejecting empty strings.
@@ -951,9 +1033,12 @@ Returns STRING when non-empty, or nil to discard it from the kill ring."
 
   (setq tempel-path minaid-tempel-directory)
 
-  ;; Abbrev definitions loader
+  ;; Abbrev definitions loader (deferred until abbrev-mode or cape-abbrev)
   (add-hook 'abbrev-mode-hook #'minaid-load-abbrev-files)
-  (when (file-directory-p minaid-abbrev-directory)
+  (advice-add 'cape-abbrev :before #'minaid--before-cape-abbrev)
+  (when (seq-some (lambda (buf)
+                    (buffer-local-value 'abbrev-mode buf))
+                  (buffer-list))
     (minaid-load-abbrev-files))
 
   ;; Marginalia command category overrides
@@ -965,6 +1050,7 @@ Returns STRING when non-empty, or nil to discard it from the kill ring."
   (minaid--restore-minibuffer)
   (minaid--restore-dabbrev)
   (remove-hook 'abbrev-mode-hook #'minaid-load-abbrev-files)
+  (advice-remove 'cape-abbrev #'minaid--before-cape-abbrev)
 
   (remove-hook 'isearch-mode-hook #'minaid--isearch-enable-anzu)
   (remove-hook 'nerd-icons-completion-mode-hook #'minaid--sync-nerd-icons-xref)
