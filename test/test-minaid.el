@@ -518,8 +518,8 @@
         (unless had-advice
           (advice-remove 'tempel--insert #'minaid--tempel-legend-start))))))
 
-(ert-deftest minaid-test/eglot-prefers-tempel-bounds ()
-  "Use Tempel's start when it differs from Eglot's start."
+(ert-deftest minaid-test/eglot-prefers-eglot-bounds ()
+  "Preserve Eglot's start and candidates when Tempel's start differs."
   (require 'tempel)
   (with-temp-buffer
     (insert "x.fo")
@@ -529,11 +529,24 @@
                (lambda () '((x.fooTemplate "expanded")))))
       (minaid-eglot-capf-setup)
       (let ((capf (funcall (car completion-at-point-functions))))
-        (should (= (car capf) 1))
-        (should (member "x.fooTemplate" (all-completions "x.fo" (nth 2 capf))))))))
+        (should (= (car capf) 3))
+        (should (member "fooLsp" (all-completions "fo" (nth 2 capf))))))))
+
+(ert-deftest minaid-test/eglot-falls-through-when-eglot-nil ()
+  "Return nil from the Eglot super Capf when Eglot returns nil."
+  (require 'tempel)
+  (with-temp-buffer
+    (insert "fo")
+    (cl-letf (((symbol-function 'eglot-completion-at-point)
+               (lambda () nil))
+              ((symbol-function 'tempel--templates)
+               (lambda () '((fooTemplate "expanded")))))
+      (minaid-eglot-capf-setup)
+      (should-not (funcall (car completion-at-point-functions)))
+      (should (memq #'tempel-complete completion-at-point-functions)))))
 
 (ert-deftest minaid-test/eglot-offers-and-expands-tempel-candidates ()
-  "Combine exclusive Eglot candidates with expandable Tempel templates."
+  "Combine Eglot candidates before expandable Tempel templates."
   (require 'tempel)
   (with-temp-buffer
     (insert "fo")
@@ -544,8 +557,8 @@
       (minaid-eglot-capf-setup)
       (let* ((capf (funcall (car completion-at-point-functions)))
              (candidates (all-completions "fo" (nth 2 capf))))
-        (should (member "fooLsp" candidates))
-        (should (member "fooTemplate" candidates))
+        (should (equal candidates '("fooLsp" "fooTemplate")))
+        (should (eq (plist-get (nthcdr 3 capf) :display-sort-function) #'identity))
         (delete-region 1 (point))
         (insert "fooTemplate")
         (funcall (plist-get (nthcdr 3 capf) :exit-function) "fooTemplate" 'finished)

@@ -501,8 +501,8 @@ Non-nil only while `minaid-mode' owns the minibuffer bindings.")
   (setq-local completion-category-defaults nil)
   (setq-local completion-at-point-functions
               (thread-last
-                (list (cape-capf-super #'tempel-complete
-                                       (cape-capf-buster #'eglot-completion-at-point))
+                (list (cape-capf-super (cape-capf-buster #'eglot-completion-at-point)
+                                       :with #'tempel-complete)
                       (minaid--word-capfs)
                       #'tempel-complete
                       #'cape-dabbrev
