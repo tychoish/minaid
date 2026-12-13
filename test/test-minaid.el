@@ -14,6 +14,7 @@
 (defvar which-key-mode)
 (defvar mu4e-compose-complete-addresses)
 (defvar mu4e-compose-mode-hook)
+(defvar marginalia-mode-hook nil)
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 ;;; Alias and Keymap Tests
@@ -881,6 +882,75 @@
       (if originally-bound
           (set symbol original-value)
         (makunbound symbol)))))
+
+(ert-deftest minaid-test/lazy-ui-one-shot-activation ()
+  "Enable Corfu early and activate Vertico, Multiform, and Marginalia lazily."
+  (let ((was-on (bound-and-true-p minaid-mode))
+        (vertico-mode nil)
+        (vertico-multiform-mode nil)
+        (marginalia-mode nil)
+        (minaid--saved-completing-read-function nil))
+    (unwind-protect
+        (progn
+          (when was-on
+            (minaid-mode -1))
+          (minaid-mode 1)
+          (should global-corfu-mode)
+          (should-not vertico-mode)
+          (should-not vertico-multiform-mode)
+          (should-not marginalia-mode)
+          (should (eq completing-read-function #'minaid--completing-read-init))
+          (should (advice-member-p #'minaid--activate-marginalia 'corfu--in-region))
+          (should (memq #'minaid--activate-vertico minibuffer-setup-hook))
+
+          ;; Corfu activation enables Marginalia once without enabling Vertico
+          (cl-letf (((symbol-function 'marginalia-mode)
+                     (lambda (arg) (setq marginalia-mode (> arg 0)))))
+            (minaid--activate-marginalia))
+          (should marginalia-mode)
+          (should-not vertico-mode)
+          (should-not (advice-member-p #'minaid--activate-marginalia 'corfu--in-region))
+
+          ;; First minibuffer access restores completing-read-function and arms Vertico
+          (let ((orig-reader (lambda (&rest _) "chosen")))
+            (setq minaid--saved-completing-read-function (cons t orig-reader))
+            (should (equal (completing-read "Pick: " '("chosen")) "chosen"))
+            (should (eq completing-read-function orig-reader)))
+          (should vertico-mode)
+          (should-not (memq #'minaid--activate-vertico minibuffer-setup-hook))
+
+          ;; First Vertico use activates vertico-multiform once
+          (should (advice-member-p #'minaid--activate-vertico-multiform 'vertico--advice))
+          (minaid--activate-vertico-multiform)
+          (should vertico-multiform-mode)
+          (should-not (advice-member-p #'minaid--activate-vertico-multiform 'vertico--advice)))
+      (minaid-mode -1)
+      (should-not (advice-member-p #'minaid--activate-marginalia 'corfu--in-region))
+      (should-not (memq #'minaid--activate-vertico minibuffer-setup-hook))
+      (when was-on
+        (minaid-mode 1)))))
+
+(ert-deftest minaid-test/disable-before-lazy-activation-restores-reader ()
+  "Disabling `minaid-mode' before minibuffer use restores `completing-read-function'."
+  (let ((was-on (bound-and-true-p minaid-mode))
+        (completing-read-function #'completing-read-default)
+        (minaid--saved-completing-read-function nil))
+    (unwind-protect
+        (progn
+          (when was-on
+            (minaid-mode -1))
+          (let ((vertico-mode nil)
+                (vertico-multiform-mode nil)
+                (marginalia-mode nil))
+            (minaid-mode 1)
+            (should (eq completing-read-function #'minaid--completing-read-init))
+            (minaid-mode -1)
+            (should (eq completing-read-function #'completing-read-default))
+            (should-not minaid--saved-completing-read-function)
+            (should-not (advice-member-p #'minaid--activate-marginalia 'corfu--in-region))
+            (should-not (memq #'minaid--activate-vertico minibuffer-setup-hook))))
+      (when was-on
+        (minaid-mode 1)))))
 
 (provide 'test-minaid)
 ;;; test-minaid.el ends here

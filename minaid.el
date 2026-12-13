@@ -22,8 +22,10 @@
 ;; Architectural principles:
 ;; 1. Unified lifecycle: `minaid-mode' coordinates activation, buffer hooks,
 ;;    and teardown across all component packages in a single switch.
-;; 2. Eager UI core: Vertico, Marginalia, Orderless, Corfu, Corfu-Quick, and Cape
-;;    are hard-required for instant minibuffer and in-buffer completion.
+;; 2. Eager Corfu, lazy Vertico/Marginalia/Multiform: Corfu activates early
+;;    for in-buffer completion; Vertico activates on first minibuffer access,
+;;    Vertico-Multiform on first Vertico use, and Marginalia on first Vertico
+;;    or Corfu activation (each via one-shot self-removing triggers).
 
 ;;; Code:
 
@@ -31,12 +33,12 @@
 (require 'seq)
 (require 'map)
 (require 'subr-x)
-(require 'vertico)
-(require 'vertico-multiform)
-(require 'marginalia)
 (require 'corfu)
 
-;; Autoload on-demand grepx commands
+;; Autoload on-demand completion UI and grepx commands
+(autoload 'vertico-mode "vertico" nil t)
+(autoload 'vertico-multiform-mode "vertico-multiform" nil t)
+(autoload 'marginalia-mode "marginalia" nil t)
 (autoload 'grepx-live "grepx" nil t)
 (autoload 'grepx-live-pwd "grepx" nil t)
 (autoload 'grepx-project "grepx" nil t)
@@ -44,6 +46,16 @@
 (autoload 'grepx-menu "grepx" nil t)
 
 ;; Forward declarations for functions and variables from lazily loaded packages
+(declare-function vertico-mode "vertico")
+(declare-function vertico--advice "vertico")
+(declare-function vertico-multiform-mode "vertico-multiform")
+(declare-function marginalia-mode "marginalia")
+(defvar vertico-resize)
+(defvar vertico-count)
+(defvar vertico-cycle)
+(defvar vertico-multiform-commands)
+(defvar vertico-multiform-categories)
+(defvar marginalia-command-categories)
 (declare-function consult-find "consult")
 (declare-function consult-info "consult")
 (declare-function consult-man "consult")
@@ -664,10 +676,13 @@ Prefers Projectile root, falling back to `project.el' and `default-directory'."
 ;;; Configuration & Keymap Wiring Helpers
 
 (defun minaid--configure-vertico ()
-  "Configure Vertico variables and multiform rules."
+  "Configure Vertico display variables."
   (setq vertico-resize t)
   (setq vertico-count minaid-vertico-count)
-  (setq vertico-cycle t)
+  (setq vertico-cycle t))
+
+(defun minaid--configure-vertico-multiform ()
+  "Configure Vertico multiform command and category overrides."
   (add-to-list 'vertico-multiform-commands '(yank (vertico-sort-function . nil) (vertico-sort-override-function . nil)))
   (add-to-list 'vertico-multiform-commands '(yank-from-kill-ring (vertico-sort-function . nil) (vertico-sort-override-function . nil)))
   (add-to-list 'vertico-multiform-commands '(consult-yank-from-kill-ring (vertico-sort-function . nil) (vertico-sort-override-function . nil)))
@@ -976,73 +991,157 @@ Returns STRING when non-empty, or nil to discard it from the kill ring."
   (setq minaid--xref-icons-prior nil)
   (setq minaid--xref-icons-last nil))
 
+(defvar minaid--saved-completing-read-function nil
+  "Saved `completing-read-function' prior to enabling `minaid-mode'.")
+
+(defun minaid--restore-completing-read-function ()
+  "Restore `completing-read-function' saved when enabling `minaid-mode'."
+  (when minaid--saved-completing-read-function
+    (when (eq completing-read-function #'minaid--completing-read-init)
+      (setq completing-read-function (cdr minaid--saved-completing-read-function)))
+    (setq minaid--saved-completing-read-function nil)))
+
+(defun minaid--activate-marginalia (&rest _)
+  "Enable and configure Marginalia once on first Vertico or Corfu use."
+  (advice-remove 'corfu--in-region #'minaid--activate-marginalia)
+  (when (fboundp 'vertico--advice)
+    (advice-remove 'vertico--advice #'minaid--activate-marginalia))
+  (when (bound-and-true-p minaid-mode)
+    (let ((gc-cons-threshold most-positive-fixnum)
+          (gc-cons-percentage 1.0))
+      (require 'marginalia)
+      (unless (bound-and-true-p marginalia-mode)
+        (marginalia-mode 1))
+      (add-to-list 'marginalia-command-categories
+                   '(consult-completion-in-region . imenu)))))
+
+(defun minaid--activate-vertico-multiform (&rest _)
+  "Enable and configure Vertico multiform once on first Vertico use."
+  (when (fboundp 'vertico--advice)
+    (advice-remove 'vertico--advice #'minaid--activate-vertico-multiform))
+  (when (bound-and-true-p minaid-mode)
+    (let ((gc-cons-threshold most-positive-fixnum)
+          (gc-cons-percentage 1.0))
+      (require 'vertico-multiform)
+      (minaid--configure-vertico-multiform)
+      (unless (bound-and-true-p vertico-multiform-mode)
+        (vertico-multiform-mode 1)))))
+
+(defun minaid--activate-vertico (&rest _)
+  "Enable and configure Vertico once on first minibuffer access."
+  (minaid--restore-completing-read-function)
+  (advice-remove 'completing-read-multiple #'minaid--activate-vertico)
+  (remove-hook 'minibuffer-setup-hook #'minaid--activate-vertico)
+  (when (bound-and-true-p minaid-mode)
+    (let ((gc-cons-threshold most-positive-fixnum)
+          (gc-cons-percentage 1.0))
+      (require 'vertico)
+      (minaid--configure-vertico)
+      (unless (bound-and-true-p vertico-mode)
+        (vertico-mode 1))
+      (if (bound-and-true-p vertico-multiform-mode)
+          (minaid--configure-vertico-multiform)
+        (advice-add 'vertico--advice :before #'minaid--activate-vertico-multiform))
+      (unless (bound-and-true-p marginalia-mode)
+        (advice-add 'vertico--advice :before #'minaid--activate-marginalia)))))
+
+(defun minaid--completing-read-init (prompt collection &optional predicate require-match initial-input hist def inherit-input-method)
+  "Activate Vertico on first `completing-read' and forward to the prior reader."
+  (let ((prior (and minaid--saved-completing-read-function
+                    (cdr minaid--saved-completing-read-function))))
+    (minaid--activate-vertico)
+    (funcall (if (or (null prior) (eq prior #'minaid--completing-read-init))
+                 #'completing-read-default
+               prior)
+             prompt collection predicate require-match initial-input hist def inherit-input-method)))
+
 (defun minaid--enable ()
   "Perform enablement of all minad completion components."
-  (setq minaid--saved-xref-show-xrefs-function
-        (and (boundp 'xref-show-xrefs-function) xref-show-xrefs-function))
-  (setq minaid--saved-xref-show-definitions-function
-        (and (boundp 'xref-show-definitions-function)
-             xref-show-definitions-function))
-  (add-hook 'nerd-icons-completion-mode-hook
-            #'minaid--install-nerd-icons-completion-advice)
-  (minaid--install-nerd-icons-completion-advice)
-  (minaid--install-minibuffer-bindings)
-  (minaid--configure-minibuffer)
-  (minaid--configure-dabbrev)
-  (minaid--configure-vertico)
-  (minaid--configure-orderless)
-  (minaid--configure-corfu)
-  (minaid--configure-embark)
-  (minaid--configure-consult)
+  (let ((gc-cons-threshold most-positive-fixnum)
+        (gc-cons-percentage 1.0))
+    (setq minaid--saved-xref-show-xrefs-function
+          (and (boundp 'xref-show-xrefs-function) xref-show-xrefs-function))
+    (setq minaid--saved-xref-show-definitions-function
+          (and (boundp 'xref-show-definitions-function)
+               xref-show-definitions-function))
+    (add-hook 'nerd-icons-completion-mode-hook
+              #'minaid--install-nerd-icons-completion-advice)
+    (minaid--install-nerd-icons-completion-advice)
+    (minaid--install-minibuffer-bindings)
+    (minaid--configure-minibuffer)
+    (minaid--configure-dabbrev)
+    (minaid--configure-orderless)
+    (minaid--configure-corfu)
+    (minaid--configure-embark)
+    (minaid--configure-consult)
 
-  ;; Activate Vertico, Marginalia, & Corfu
-  (vertico-mode 1)
-  (vertico-multiform-mode 1)
-  (marginalia-mode 1)
-  (global-corfu-mode 1)
+    ;; Activate Corfu early; defer Vertico, Multiform, and Marginalia via one-shot triggers
+    (global-corfu-mode 1)
+    (if (bound-and-true-p vertico-mode)
+        (progn
+          (minaid--configure-vertico)
+          (if (bound-and-true-p vertico-multiform-mode)
+              (minaid--configure-vertico-multiform)
+            (advice-add 'vertico--advice :before #'minaid--activate-vertico-multiform))
+          (unless (bound-and-true-p marginalia-mode)
+            (advice-add 'vertico--advice :before #'minaid--activate-marginalia)))
+      (unless minaid--saved-completing-read-function
+        (setq minaid--saved-completing-read-function (cons t completing-read-function)))
+      (setq completing-read-function #'minaid--completing-read-init)
+      (advice-add 'completing-read-multiple :before #'minaid--activate-vertico)
+      (add-hook 'minibuffer-setup-hook #'minaid--activate-vertico -90))
+    (if (bound-and-true-p marginalia-mode)
+        (add-to-list 'marginalia-command-categories
+                     '(consult-completion-in-region . imenu))
+      (advice-add 'corfu--in-region :before #'minaid--activate-marginalia))
 
-  ;; Search and xref integrations
-  (minaid--configure-anzu-state)
-  (add-hook 'isearch-mode-hook #'minaid--isearch-enable-anzu)
-  (add-hook 'nerd-icons-completion-mode-hook #'minaid--sync-nerd-icons-xref)
-  (minaid--sync-nerd-icons-xref)
+    ;; Search and xref integrations
+    (minaid--configure-anzu-state)
+    (add-hook 'isearch-mode-hook #'minaid--isearch-enable-anzu)
+    (add-hook 'nerd-icons-completion-mode-hook #'minaid--sync-nerd-icons-xref)
+    (minaid--sync-nerd-icons-xref)
 
-  ;; Capf major mode hooks
-  (advice-add 'tempel--insert :after #'minaid--tempel-legend-start)
-  (add-hook 'eglot-managed-mode-hook #'minaid-eglot-capf-setup)
-  (add-hook 'emacs-lisp-mode-hook #'minaid-elisp-capf-setup)
-  (add-hook 'telega-chat-mode-hook #'minaid-text-mode-capf-setup)
-  (add-hook 'text-mode-hook #'minaid-text-mode-capf-setup)
-  (add-hook 'message-mode-hook #'minaid-text-mode-capf-setup)
-  (add-hook 'mu4e-compose-mode-hook #'minaid-mu4e-capf-setup)
-  (add-hook 'prog-mode-hook #'minaid-prog-mode-capf-setup)
+    ;; Capf major mode hooks
+    (advice-add 'tempel--insert :after #'minaid--tempel-legend-start)
+    (add-hook 'eglot-managed-mode-hook #'minaid-eglot-capf-setup)
+    (add-hook 'emacs-lisp-mode-hook #'minaid-elisp-capf-setup)
+    (add-hook 'telega-chat-mode-hook #'minaid-text-mode-capf-setup)
+    (add-hook 'text-mode-hook #'minaid-text-mode-capf-setup)
+    (add-hook 'message-mode-hook #'minaid-text-mode-capf-setup)
+    (add-hook 'mu4e-compose-mode-hook #'minaid-mu4e-capf-setup)
+    (add-hook 'prog-mode-hook #'minaid-prog-mode-capf-setup)
 
-  ;; Corfu buffer hooks (add-hook works even before modes load)
-  (add-hook 'text-mode-hook #'minaid-corfu-text-mode-setup)
-  (add-hook 'prog-mode-hook #'minaid-corfu-prog-mode-setup)
-  (add-hook 'comint-mode-hook #'minaid-corfu-prog-mode-setup)
-  (add-hook 'eat-mode-hook #'minaid-corfu-prog-mode-setup)
-  (add-hook 'eshell-mode-hook #'minaid-corfu-prog-mode-setup)
-  (add-hook 'shell-mode-hook #'minaid-corfu-prog-mode-setup)
-  (add-hook 'agent-shell-mode-hook #'minaid-corfu-agent-shell-setup)
-  (add-hook 'agent-shell-queue-capture-mode-hook #'minaid-corfu-text-mode-setup)
-  (add-hook 'orgx-capture-shell-mode-hook #'minaid-corfu-orgx-capture-shell-setup)
+    ;; Corfu buffer hooks (add-hook works even before modes load)
+    (add-hook 'text-mode-hook #'minaid-corfu-text-mode-setup)
+    (add-hook 'prog-mode-hook #'minaid-corfu-prog-mode-setup)
+    (add-hook 'comint-mode-hook #'minaid-corfu-prog-mode-setup)
+    (add-hook 'eat-mode-hook #'minaid-corfu-prog-mode-setup)
+    (add-hook 'eshell-mode-hook #'minaid-corfu-prog-mode-setup)
+    (add-hook 'shell-mode-hook #'minaid-corfu-prog-mode-setup)
+    (add-hook 'agent-shell-mode-hook #'minaid-corfu-agent-shell-setup)
+    (add-hook 'agent-shell-queue-capture-mode-hook #'minaid-corfu-text-mode-setup)
+    (add-hook 'orgx-capture-shell-mode-hook #'minaid-corfu-orgx-capture-shell-setup)
 
-  (setq tempel-path minaid-tempel-directory)
+    (setq tempel-path minaid-tempel-directory)
 
-  ;; Abbrev definitions loader (deferred until abbrev-mode or cape-abbrev)
-  (add-hook 'abbrev-mode-hook #'minaid-load-abbrev-files)
-  (advice-add 'cape-abbrev :before #'minaid--before-cape-abbrev)
-  (when (seq-some (lambda (buf)
-                    (buffer-local-value 'abbrev-mode buf))
-                  (buffer-list))
-    (minaid-load-abbrev-files))
-
-  ;; Marginalia command category overrides
-  (add-to-list 'marginalia-command-categories '(consult-completion-in-region . imenu)))
+    ;; Abbrev definitions loader (deferred until abbrev-mode or cape-abbrev)
+    (add-hook 'abbrev-mode-hook #'minaid-load-abbrev-files)
+    (advice-add 'cape-abbrev :before #'minaid--before-cape-abbrev)
+    (when (seq-some (lambda (buf)
+                      (buffer-local-value 'abbrev-mode buf))
+                    (buffer-list))
+      (minaid-load-abbrev-files))))
 
 (defun minaid--disable ()
   "Tear down all minad completion components and restore original state."
+  (minaid--restore-completing-read-function)
+  (advice-remove 'completing-read-multiple #'minaid--activate-vertico)
+  (remove-hook 'minibuffer-setup-hook #'minaid--activate-vertico)
+  (advice-remove 'corfu--in-region #'minaid--activate-marginalia)
+  (when (fboundp 'vertico--advice)
+    (advice-remove 'vertico--advice #'minaid--activate-vertico-multiform)
+    (advice-remove 'vertico--advice #'minaid--activate-marginalia))
+
   (minaid--restore-minibuffer-bindings)
   (minaid--restore-minibuffer)
   (minaid--restore-dabbrev)
@@ -1059,9 +1158,12 @@ Returns STRING when non-empty, or nil to discard it from the kill ring."
   (advice-remove 'register-preview 'consult-register-window)
 
   ;; Deactivate Vertico, Marginalia, & Corfu
-  (vertico-mode -1)
-  (vertico-multiform-mode -1)
-  (marginalia-mode -1)
+  (when (bound-and-true-p vertico-mode)
+    (vertico-mode -1))
+  (when (bound-and-true-p vertico-multiform-mode)
+    (vertico-multiform-mode -1))
+  (when (bound-and-true-p marginalia-mode)
+    (marginalia-mode -1))
   (global-corfu-mode -1)
 
   ;; Restore completion styles
