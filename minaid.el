@@ -138,7 +138,6 @@
 (defun minaid--install-nerd-icons-completion-advice (&rest _)
   "Install buffer liveness guard on `nerd-icons-completion-get-icon'."
   (when (featurep 'nerd-icons-completion)
-    (remove-hook 'after-load-functions #'minaid--install-nerd-icons-completion-advice)
     (cl-defmethod nerd-icons-completion-get-icon :around (candidate (_category (eql buffer)))
       "Skip icon lookup when CANDIDATE names a killed buffer."
       (if (buffer-live-p (get-buffer candidate))
@@ -984,10 +983,9 @@ Returns STRING when non-empty, or nil to discard it from the kill ring."
   (setq minaid--saved-xref-show-definitions-function
         (and (boundp 'xref-show-definitions-function)
              xref-show-definitions-function))
-  (if (featurep 'nerd-icons-completion)
-      (minaid--install-nerd-icons-completion-advice)
-    (add-hook 'after-load-functions
-              #'minaid--install-nerd-icons-completion-advice))
+  (add-hook 'nerd-icons-completion-mode-hook
+            #'minaid--install-nerd-icons-completion-advice)
+  (minaid--install-nerd-icons-completion-advice)
   (minaid--install-minibuffer-bindings)
   (minaid--configure-minibuffer)
   (minaid--configure-dabbrev)
@@ -1053,7 +1051,7 @@ Returns STRING when non-empty, or nil to discard it from the kill ring."
 
   (remove-hook 'isearch-mode-hook #'minaid--isearch-enable-anzu)
   (remove-hook 'nerd-icons-completion-mode-hook #'minaid--sync-nerd-icons-xref)
-  (remove-hook 'after-load-functions
+  (remove-hook 'nerd-icons-completion-mode-hook
                #'minaid--install-nerd-icons-completion-advice)
   (minaid--restore-nerd-icons-xref)
 
