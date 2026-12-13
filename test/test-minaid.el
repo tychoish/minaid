@@ -88,6 +88,55 @@
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 ;;; Mode Lifecycle Tests
 
+(ert-deftest minaid-test/repeated-enable-preserves-original-settings ()
+  "Enabling twice must not overwrite the state restored on disable."
+  (let ((minaid-mode nil)
+        (minaid--active nil)
+        (enable-count 0)
+        (disable-count 0))
+    (cl-letf (((symbol-function 'minaid--enable)
+               (lambda () (setq enable-count (1+ enable-count))))
+              ((symbol-function 'minaid--disable)
+               (lambda () (setq disable-count (1+ disable-count)))))
+      (minaid-mode 1)
+      (minaid-mode 1)
+      (should (= enable-count 1))
+      (minaid-mode -1)
+      (minaid-mode -1)
+      (should (= disable-count 1))
+      (minaid-mode 1)
+      (should (= enable-count 2)))))
+
+(ert-deftest minaid-test/failed-enable-rolls-back ()
+  "A failed activation tears down partial initialization and permits retry."
+  (let ((minaid-mode nil)
+        (minaid--active nil)
+        cleaned)
+    (cl-letf (((symbol-function 'minaid--enable)
+               (lambda () (error "Activation failed")))
+              ((symbol-function 'minaid--disable)
+               (lambda () (setq cleaned t))))
+      (should-error (minaid-mode 1))
+      (should cleaned)
+      (should-not minaid-mode)
+      (should-not minaid--active))))
+
+(ert-deftest minaid-test/early-enable-failure-preserves-xref ()
+  "Actual teardown must preserve callbacks when setup fails before Consult."
+  (require 'xref)
+  (let ((minaid-mode nil)
+        (minaid--active nil)
+        (minaid--saved-xref-show-xrefs-function nil)
+        (minaid--saved-xref-show-definitions-function nil)
+        (xref-show-xrefs-function #'ignore)
+        (xref-show-definitions-function #'ignore))
+    (cl-letf (((symbol-function 'minaid--install-minibuffer-bindings)
+               (lambda () (error "Invalid binding"))))
+      (should-error (minaid-mode 1))
+      (should-not minaid--active)
+      (should (eq xref-show-xrefs-function #'ignore))
+      (should (eq xref-show-definitions-function #'ignore)))))
+
 (ert-deftest minaid-test/marginalia-does-not-control-completion-icons ()
   "Enabling minaid must not install a hook that toggles completion icons."
   (let ((marginalia-mode-hook nil)

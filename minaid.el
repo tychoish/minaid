@@ -145,10 +145,6 @@
           (cl-call-next-method)
         ""))))
 
-(if (featurep 'nerd-icons-completion)
-    (minaid--install-nerd-icons-completion-advice)
-  (add-hook 'after-load-functions #'minaid--install-nerd-icons-completion-advice))
-
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 ;;; Customization
 
@@ -734,12 +730,6 @@ Prefers Projectile root, falling back to `project.el' and `default-directory'."
 (defun minaid--configure-consult ()
   "Configure Consult variables, xref hooks, and deferred customizations."
   (setq register-preview-delay 0.1)
-  (setq minaid--saved-xref-show-xrefs-function
-        (or minaid--saved-xref-show-xrefs-function
-            (and (boundp 'xref-show-xrefs-function) xref-show-xrefs-function)))
-  (setq minaid--saved-xref-show-definitions-function
-        (or minaid--saved-xref-show-definitions-function
-            (and (boundp 'xref-show-definitions-function) xref-show-definitions-function)))
   (setq xref-show-xrefs-function 'consult-xref)
   (setq xref-show-definitions-function 'consult-xref)
   (setq consult-narrow-key "C-+")
@@ -989,6 +979,15 @@ Returns STRING when non-empty, or nil to discard it from the kill ring."
 
 (defun minaid--enable ()
   "Perform enablement of all minad completion components."
+  (setq minaid--saved-xref-show-xrefs-function
+        (and (boundp 'xref-show-xrefs-function) xref-show-xrefs-function))
+  (setq minaid--saved-xref-show-definitions-function
+        (and (boundp 'xref-show-definitions-function)
+             xref-show-definitions-function))
+  (if (featurep 'nerd-icons-completion)
+      (minaid--install-nerd-icons-completion-advice)
+    (add-hook 'after-load-functions
+              #'minaid--install-nerd-icons-completion-advice))
   (minaid--install-minibuffer-bindings)
   (minaid--configure-minibuffer)
   (minaid--configure-dabbrev)
@@ -1054,6 +1053,8 @@ Returns STRING when non-empty, or nil to discard it from the kill ring."
 
   (remove-hook 'isearch-mode-hook #'minaid--isearch-enable-anzu)
   (remove-hook 'nerd-icons-completion-mode-hook #'minaid--sync-nerd-icons-xref)
+  (remove-hook 'after-load-functions
+               #'minaid--install-nerd-icons-completion-advice)
   (minaid--restore-nerd-icons-xref)
 
   ;; Remove Consult advice
@@ -1105,12 +1106,10 @@ Returns STRING when non-empty, or nil to discard it from the kill ring."
   (remove-hook 'shell-mode-hook #'minaid-corfu-prog-mode-setup)
   (remove-hook 'agent-shell-mode-hook #'minaid-corfu-agent-shell-setup)
   (remove-hook 'agent-shell-queue-capture-mode-hook #'minaid-corfu-text-mode-setup)
-  (remove-hook 'orgx-capture-shell-mode-hook #'minaid-corfu-orgx-capture-shell-setup)
-  (dolist (buf (buffer-list))
-    (when (buffer-live-p buf)
-      (with-current-buffer buf
-        (when (bound-and-true-p corfu-mode)
-          (corfu-mode -1))))))
+  (remove-hook 'orgx-capture-shell-mode-hook #'minaid-corfu-orgx-capture-shell-setup))
+
+(defvar minaid--active (bound-and-true-p minaid-mode)
+  "Non-nil after Minaid has initialized its managed components.")
 
 ;;;###autoload
 (define-minor-mode minaid-mode
@@ -1121,9 +1120,17 @@ and Embark integrations."
   :keymap minaid-global-map
   :group 'minaid
   :lighter nil
-  (if minaid-mode
-      (minaid--enable)
-    (minaid--disable)))
+  (cond
+   ((and minaid-mode (not minaid--active))
+    (setq minaid--active t)
+    (condition-case err
+        (minaid--enable)
+      (error
+       (minaid-mode -1)
+       (signal (car err) (cdr err)))))
+   ((and (not minaid-mode) minaid--active)
+    (minaid--disable)
+    (setq minaid--active nil))))
 
 (provide 'minaid)
 ;;; minaid.el ends here
