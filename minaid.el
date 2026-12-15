@@ -33,23 +33,23 @@
 (require 'seq)
 (require 'map)
 (require 'subr-x)
-(require 'corfu)
-
-;; Autoload on-demand completion UI and grepx commands
-(autoload 'vertico-mode "vertico" nil t)
-(autoload 'vertico-multiform-mode "vertico-multiform" nil t)
-(autoload 'marginalia-mode "marginalia" nil t)
-(autoload 'grepx-live "grepx" nil t)
-(autoload 'grepx-live-pwd "grepx" nil t)
-(autoload 'grepx-project "grepx" nil t)
-(autoload 'grepx-directory "grepx" nil t)
-(autoload 'grepx-menu "grepx" nil t)
 
 ;; Forward declarations for functions and variables from lazily loaded packages
+(declare-function corfu-mode "corfu")
+(declare-function global-corfu-mode "corfu")
+(declare-function corfu--in-region "corfu")
+(declare-function corfu-complete "corfu")
+(declare-function corfu-insert "corfu")
+(declare-function corfu-insert-separator "corfu")
 (declare-function vertico-mode "vertico")
 (declare-function vertico--advice "vertico")
 (declare-function vertico-multiform-mode "vertico-multiform")
 (declare-function marginalia-mode "marginalia")
+(declare-function grepx-live "grepx")
+(declare-function grepx-live-pwd "grepx")
+(declare-function grepx-project "grepx")
+(declare-function grepx-directory "grepx")
+(declare-function grepx-menu "grepx")
 (defvar vertico-resize)
 (defvar vertico-count)
 (defvar vertico-cycle)
@@ -86,9 +86,6 @@
 (declare-function corfu-quick-jump "corfu-quick")
 (declare-function corfu-quick-complete "corfu-quick")
 (declare-function corfu-quick-insert "corfu-quick")
-(autoload 'corfu-history-mode "corfu-history" nil t)
-(autoload 'corfu-indexed-mode "corfu-indexed" nil t)
-(autoload 'corfu-popupinfo-mode "corfu-popupinfo" nil t)
 (declare-function cape-capf-inside-comment "cape")
 (declare-function cape-capf-inside-string "cape")
 (declare-function cape-capf-inside-code "cape")
@@ -145,6 +142,18 @@
 (defvar completion-preview-sort-function)
 (defvar corfu-auto-prefix)
 (defvar corfu-auto-delay)
+(defvar corfu-auto)
+(defvar corfu-cycle)
+(defvar corfu-quit-at-boundary)
+(defvar corfu-quit-no-match)
+(defvar corfu-preview-current)
+(defvar corfu-preselect)
+(defvar corfu-on-exact-match)
+(defvar corfu-margin-formatters)
+(defvar corfu-mode-hook)
+(defvar corfu-map)
+(defvar global-corfu-minibuffer)
+(defvar global-corfu-mode)
 (defvar eglot--managed-mode)
 
 (defun minaid--install-nerd-icons-completion-advice (&rest _)
@@ -178,6 +187,13 @@
 (defcustom minaid-corfu-auto-delay 0.15
   "Idle delay in seconds before Corfu popup appears."
   :type 'number
+  :group 'minaid)
+
+(defcustom minaid-defer-corfu t
+  "When non-nil, defer loading and enabling Corfu until first buffer or command.
+In frameless daemons, waits for a buffer mode change, `corfu-mode'
+invocation, or first frame."
+  :type 'boolean
   :group 'minaid)
 
 ;;;###autoload
@@ -263,67 +279,87 @@ Uses `kill-transform-function' to reject empty additions."
   :type 'directory
   :group 'minaid)
 
+(eval-and-compile
+  (defun minaid--compile-key (key)
+    "Parse KEY string at compile time into a key vector."
+    (unless (and (stringp key) (key-valid-p key))
+      (error "Invalid key sequence in minaid: %S" key))
+    (key-parse key)))
+
+(defmacro minaid--define-keys (map &rest pairs)
+  "Bind alternating KEY DEF PAIRS in MAP, parsing KEY at compile time."
+  (declare (indent 1))
+  (let (forms)
+    (while pairs
+      (let ((key (pop pairs))
+            (def (pop pairs)))
+        (push `(define-key ,map ,(minaid--compile-key key) ,def) forms)))
+    `(progn ,@(nreverse forms))))
+
 (defvaralias 'minaid-map 'minaid-completion-map
   "Alias for `minaid-completion-map', container for completion-at-point shortcuts.")
 
 (defvar-keymap minaid-completion-map
   :doc "Completion and template commands under C-c .")
 
-(keymap-set minaid-completion-map "TAB" #'completion-at-point)
-(keymap-set minaid-completion-map "." #'completion-at-point)
-(keymap-set minaid-completion-map "p" #'completion-at-point)
-(keymap-set minaid-completion-map "/" #'dabbrev-expand)
-(keymap-set minaid-completion-map "c" #'dabbrev-completion)
-(keymap-set minaid-completion-map "i" #'tempel-insert)
-(keymap-set minaid-completion-map "t" #'tempel-insert)
-(keymap-set minaid-completion-map "s" #'tempel-complete)
-(keymap-set minaid-completion-map "x" #'tempel-expand)
-(keymap-set minaid-completion-map "]" #'tempel-next)
-(keymap-set minaid-completion-map "[" #'tempel-previous)
-(keymap-set minaid-completion-map "RET" #'tempel-done)
-(keymap-set minaid-completion-map "v" #'minaid-open-custom-template-file)
-(keymap-set minaid-completion-map "d" #'cape-dabbrev)
-(keymap-set minaid-completion-map "h" #'cape-history)
-(keymap-set minaid-completion-map "f" #'cape-file)
-(keymap-set minaid-completion-map "n" #'cape-elisp-symbol)
-(keymap-set minaid-completion-map "b" #'cape-elisp-block)
-(keymap-set minaid-completion-map "a" #'cape-abbrev)
-(keymap-set minaid-completion-map "l" #'cape-line)
-(keymap-set minaid-completion-map "w" #'cape-dict)
-(keymap-set minaid-completion-map "k" #'cape-keyword)
-(keymap-set minaid-completion-map ":" #'cape-emoji)
-(keymap-set minaid-completion-map "e" #'cape-emoji)
-(keymap-set minaid-completion-map "m" #'cape-sgml)
-(keymap-set minaid-completion-map "u" #'cape-rfc1345)
-(keymap-set minaid-completion-map ";" #'minaid-corfu-at-point)
-(keymap-set minaid-completion-map "\\" #'cape-tex)
+(minaid--define-keys minaid-completion-map
+  "TAB" #'completion-at-point
+  "." #'completion-at-point
+  "p" #'completion-at-point
+  "/" #'dabbrev-expand
+  "c" #'dabbrev-completion
+  "i" #'tempel-insert
+  "t" #'tempel-insert
+  "s" #'tempel-complete
+  "x" #'tempel-expand
+  "]" #'tempel-next
+  "[" #'tempel-previous
+  "RET" #'tempel-done
+  "v" #'minaid-open-custom-template-file
+  "d" #'cape-dabbrev
+  "h" #'cape-history
+  "f" #'cape-file
+  "n" #'cape-elisp-symbol
+  "b" #'cape-elisp-block
+  "a" #'cape-abbrev
+  "l" #'cape-line
+  "w" #'cape-dict
+  "k" #'cape-keyword
+  ":" #'cape-emoji
+  "e" #'cape-emoji
+  "m" #'cape-sgml
+  "u" #'cape-rfc1345
+  ";" #'minaid-corfu-at-point
+  "\\" #'cape-tex)
 
 (defvar-keymap minaid-consult-search-map
   :doc "Search and grep commands under C-c C-; s (preferring grepx)")
 
-(keymap-set minaid-consult-search-map "l" 'consult-line)
-(keymap-set minaid-consult-search-map "m" 'consult-line-multi)
-(keymap-set minaid-consult-search-map "k" 'consult-keep-lines)
-(keymap-set minaid-consult-search-map "f" 'consult-focus-lines)
-(keymap-set minaid-consult-search-map "r" #'grepx-live)
-(keymap-set minaid-consult-search-map "g" #'grepx-project)
-(keymap-set minaid-consult-search-map "d" #'grepx-directory)
-(keymap-set minaid-consult-search-map "s" #'grepx-live-pwd)
-(keymap-set minaid-consult-search-map "?" #'grepx-menu)
+(minaid--define-keys minaid-consult-search-map
+  "l" 'consult-line
+  "m" 'consult-line-multi
+  "k" 'consult-keep-lines
+  "f" 'consult-focus-lines
+  "r" #'grepx-live
+  "g" #'grepx-project
+  "d" #'grepx-directory
+  "s" #'grepx-live-pwd
+  "?" #'grepx-menu)
 
 (defvar-keymap minaid-consult-map
   :doc "Consult and Grepx search commands under C-c C-;")
 
-(keymap-set minaid-consult-map "s" (cons "search" minaid-consult-search-map))
-(keymap-set minaid-consult-map "t" 'tempel-insert)
-(keymap-set minaid-consult-map "h" 'consult-history)
-(keymap-set minaid-consult-map "d" #'grepx-live-pwd)
-(keymap-set minaid-consult-map "r" #'grepx-live)
-(keymap-set minaid-consult-map "g" #'grepx-project)
-(keymap-set minaid-consult-map "m" #'grepx-menu)
-(keymap-set minaid-consult-map "k" 'consult-kmacro)
-(keymap-set minaid-consult-map "f" #'consult-flyspell)
-(keymap-set minaid-consult-map "c" #'consult-flycheck)
+(minaid--define-keys minaid-consult-map
+  "s" (cons "search" minaid-consult-search-map)
+  "t" 'tempel-insert
+  "h" 'consult-history
+  "d" #'grepx-live-pwd
+  "r" #'grepx-live
+  "g" #'grepx-project
+  "m" #'grepx-menu
+  "k" 'consult-kmacro
+  "f" #'consult-flyspell
+  "c" #'consult-flycheck)
 
 (defvaralias 'minaid-mode-map 'minaid-global-map
   "Alias for `minaid-global-map' matching conventional minor-mode keymap name.")
@@ -331,53 +367,55 @@ Uses `kill-transform-function' to reject empty additions."
 (defvar-keymap minaid-global-map
   :doc "Global keybindings managed by `minaid-mode'.")
 
-(keymap-set minaid-global-map "C-c ." (cons "completion" minaid-completion-map))
-(keymap-set minaid-global-map "C-c C-;" (cons "consult" minaid-consult-map))
-(keymap-set minaid-global-map "M-/" #'dabbrev-completion)
-(keymap-set minaid-global-map "C-M-/" #'dabbrev-expand)
-(keymap-set minaid-global-map "C-<tab>" #'completion-at-point)
-(keymap-set minaid-global-map "C-." 'embark-act)
-(keymap-set minaid-global-map "C-c H" 'embark-bindings)
-(keymap-set minaid-global-map "M-;" 'embark-dwim)
-(keymap-set minaid-global-map "<remap> <Info-search>" 'consult-info)
-(keymap-set minaid-global-map "C-x :" 'consult-complex-command)
-(keymap-set minaid-global-map "C-x b" 'consult-buffer)
-(keymap-set minaid-global-map "C-x 4 b" 'consult-buffer-other-window)
-(keymap-set minaid-global-map "C-x 5 b" 'consult-buffer-other-frame)
-(keymap-set minaid-global-map "C-x t b" 'consult-buffer-other-tab)
-(keymap-set minaid-global-map "C-x r b" 'consult-bookmark)
-(keymap-set minaid-global-map "C-x p b" 'consult-project-buffer)
-(keymap-set minaid-global-map "C-x C-r" 'consult-recent-file)
-(keymap-set minaid-global-map "C-c C-x r r" 'consult-register)
-(keymap-set minaid-global-map "M-'" 'consult-register-store)
-(keymap-set minaid-global-map "M-#" 'consult-register-load)
-(keymap-set minaid-global-map "C-M-#" 'consult-register)
-(keymap-set minaid-global-map "M-y" 'consult-yank-from-kill-ring)
-(keymap-set minaid-global-map "C-M-I" 'consult-imenu-multi)
-(keymap-set minaid-global-map "M-g e" 'consult-compile-error)
-(keymap-set minaid-global-map "M-g g" 'consult-goto-line)
-(keymap-set minaid-global-map "M-g M-g" 'consult-goto-line)
-(keymap-set minaid-global-map "M-g m" 'consult-mark)
-(keymap-set minaid-global-map "M-g k" 'consult-global-mark)
-(keymap-set minaid-global-map "M-g i" 'consult-imenu)
-(keymap-set minaid-global-map "M-g s" 'consult-line)
-(keymap-set minaid-global-map "M-g r" #'grepx-live)
-(keymap-set minaid-global-map "M-i" 'consult-imenu)
-(keymap-set minaid-global-map "M-s r" #'grepx-live)
-(keymap-set minaid-global-map "M-s g" #'grepx-project)
-(keymap-set minaid-global-map "M-s d" #'grepx-directory)
-(keymap-set minaid-global-map "M-s f" #'minaid-consult-find-at-point)
-(keymap-set minaid-global-map "M-s c" 'consult-locate)
-(keymap-set minaid-global-map "M-s e" 'consult-isearch-history)
-(keymap-set minaid-global-map "M-s l" 'consult-line)
-(keymap-set minaid-global-map "M-s L" 'consult-line-multi)
-(keymap-set minaid-global-map "M-s m" #'grepx-menu)
+(minaid--define-keys minaid-global-map
+  "C-c ." (cons "completion" minaid-completion-map)
+  "C-c C-;" (cons "consult" minaid-consult-map)
+  "M-/" #'dabbrev-completion
+  "C-M-/" #'dabbrev-expand
+  "C-<tab>" #'completion-at-point
+  "C-." 'embark-act
+  "C-c H" 'embark-bindings
+  "M-;" 'embark-dwim
+  "<remap> <Info-search>" 'consult-info
+  "C-x :" 'consult-complex-command
+  "C-x b" 'consult-buffer
+  "C-x 4 b" 'consult-buffer-other-window
+  "C-x 5 b" 'consult-buffer-other-frame
+  "C-x t b" 'consult-buffer-other-tab
+  "C-x r b" 'consult-bookmark
+  "C-x p b" 'consult-project-buffer
+  "C-x C-r" 'consult-recent-file
+  "C-c C-x r r" 'consult-register
+  "M-'" 'consult-register-store
+  "M-#" 'consult-register-load
+  "C-M-#" 'consult-register
+  "M-y" 'consult-yank-from-kill-ring
+  "C-M-I" 'consult-imenu-multi
+  "M-g e" 'consult-compile-error
+  "M-g g" 'consult-goto-line
+  "M-g M-g" 'consult-goto-line
+  "M-g m" 'consult-mark
+  "M-g k" 'consult-global-mark
+  "M-g i" 'consult-imenu
+  "M-g s" 'consult-line
+  "M-g r" #'grepx-live
+  "M-i" 'consult-imenu
+  "M-s r" #'grepx-live
+  "M-s g" #'grepx-project
+  "M-s d" #'grepx-directory
+  "M-s f" #'minaid-consult-find-at-point
+  "M-s c" 'consult-locate
+  "M-s e" 'consult-isearch-history
+  "M-s l" 'consult-line
+  "M-s L" 'consult-line-multi
+  "M-s m" #'grepx-menu)
 
 ;; Isearch integration (built-in map)
-(keymap-set isearch-mode-map "M-e" #'consult-isearch-history)
-(keymap-set isearch-mode-map "M-s e" #'consult-isearch-history)
-(keymap-set isearch-mode-map "M-s l" #'consult-line)
-(keymap-set isearch-mode-map "M-s L" #'consult-line-multi)
+(minaid--define-keys isearch-mode-map
+  "M-e" #'consult-isearch-history
+  "M-s e" #'consult-isearch-history
+  "M-s l" #'consult-line
+  "M-s L" #'consult-line-multi)
 
 ;; Minibuffer integration (built-in map), installed by `minaid-mode' only.
 (defconst minaid-minibuffer-bindings
@@ -629,6 +667,7 @@ file, and TAB completion."
 (defun minaid-corfu-at-point ()
   "Run `completion-at-point' forcing Corfu in-region completion UI."
   (interactive)
+  (require 'corfu)
   (let ((completion-in-region-function #'corfu--in-region))
     (completion-at-point)))
 
@@ -722,15 +761,16 @@ Prefers Projectile root, falling back to `project.el' and `default-directory'."
   (add-hook 'corfu-mode-hook #'corfu-popupinfo-mode)
   (when (fboundp 'nerd-icons-corfu-formatter)
     (add-to-list 'corfu-margin-formatters #'nerd-icons-corfu-formatter))
-  (keymap-set corfu-map "C-<tab>" #'corfu-quick-complete)
-  (keymap-set corfu-map "<tab>" #'corfu-complete)
-  (keymap-set corfu-map "<return>" #'corfu-insert)
-  (keymap-set corfu-map "C-<return>" #'corfu-quick-insert)
-  (keymap-set corfu-map "M-SPC" #'corfu-insert-separator)
-  (keymap-set corfu-map "C-SPC" #'corfu-insert-separator)
-  (keymap-set corfu-map "<backtab>" #'corfu-insert-separator)
-  (keymap-set corfu-map "C-j" #'corfu-quick-jump)
-  (keymap-set corfu-map "M-d" #'corfu-popupinfo-toggle))
+  (minaid--define-keys corfu-map
+    "C-<tab>" #'corfu-quick-complete
+    "<tab>" #'corfu-complete
+    "<return>" #'corfu-insert
+    "C-<return>" #'corfu-quick-insert
+    "M-SPC" #'corfu-insert-separator
+    "C-SPC" #'corfu-insert-separator
+    "<backtab>" #'corfu-insert-separator
+    "C-j" #'corfu-quick-jump
+    "M-d" #'corfu-popupinfo-toggle))
 
 (defun minaid--configure-embark ()
   "Configure Embark prompter and buffer display rules."
@@ -1055,6 +1095,31 @@ Returns STRING when non-empty, or nil to discard it from the kill ring."
                prior)
              prompt collection predicate require-match initial-input hist def inherit-input-method)))
 
+(defvar minaid--corfu-timer nil
+  "Pending idle timer for deferred Corfu activation.")
+
+(defun minaid--cancel-corfu-deferral ()
+  "Cancel pending deferred Corfu activation triggers."
+  (remove-hook 'after-change-major-mode-hook #'minaid--activate-corfu)
+  (remove-hook 'pre-command-hook #'minaid--activate-corfu)
+  (remove-hook 'after-make-frame-functions #'minaid--activate-corfu)
+  (advice-remove 'minaid-corfu-at-point #'minaid--activate-corfu)
+  (advice-remove 'corfu-mode #'minaid--activate-corfu)
+  (when (timerp minaid--corfu-timer)
+    (cancel-timer minaid--corfu-timer)
+    (setq minaid--corfu-timer nil)))
+
+(defun minaid--activate-corfu (&rest _)
+  "Load, configure, and enable Corfu once on first buffer or command use."
+  (minaid--cancel-corfu-deferral)
+  (when (bound-and-true-p minaid-mode)
+    (let ((gc-cons-threshold most-positive-fixnum)
+          (gc-cons-percentage 1.0))
+      (require 'corfu)
+      (minaid--configure-corfu)
+      (unless (bound-and-true-p global-corfu-mode)
+        (global-corfu-mode 1)))))
+
 (defun minaid--enable ()
   "Perform enablement of all minad completion components."
   (let ((gc-cons-threshold most-positive-fixnum)
@@ -1071,12 +1136,28 @@ Returns STRING when non-empty, or nil to discard it from the kill ring."
     (minaid--configure-minibuffer)
     (minaid--configure-dabbrev)
     (minaid--configure-orderless)
-    (minaid--configure-corfu)
     (minaid--configure-embark)
     (minaid--configure-consult)
 
-    ;; Activate Corfu early; defer Vertico, Multiform, and Marginalia via one-shot triggers
-    (global-corfu-mode 1)
+    ;; Activate Corfu lazily unless already active or deferral is disabled;
+    ;; defer Vertico, Multiform, and Marginalia via one-shot triggers.
+    (cond
+     ((bound-and-true-p global-corfu-mode)
+      (minaid--configure-corfu))
+     (minaid-defer-corfu
+      (add-hook 'after-change-major-mode-hook #'minaid--activate-corfu -90)
+      (add-hook 'pre-command-hook #'minaid--activate-corfu)
+      (advice-add 'minaid-corfu-at-point :before #'minaid--activate-corfu)
+      (advice-add 'corfu-mode :before #'minaid--activate-corfu)
+      (if (and (daemonp) (not (cdr (frame-list))))
+          (add-hook 'after-make-frame-functions #'minaid--activate-corfu)
+        (unless noninteractive
+          (setq minaid--corfu-timer
+                (run-with-idle-timer 0.5 nil #'minaid--activate-corfu)))))
+     (t
+      (require 'corfu)
+      (minaid--configure-corfu)
+      (global-corfu-mode 1)))
     (if (bound-and-true-p vertico-mode)
         (progn
           (minaid--configure-vertico)
@@ -1134,6 +1215,7 @@ Returns STRING when non-empty, or nil to discard it from the kill ring."
 
 (defun minaid--disable ()
   "Tear down all minad completion components and restore original state."
+  (minaid--cancel-corfu-deferral)
   (minaid--restore-completing-read-function)
   (advice-remove 'completing-read-multiple #'minaid--activate-vertico)
   (remove-hook 'minibuffer-setup-hook #'minaid--activate-vertico)
@@ -1164,7 +1246,8 @@ Returns STRING when non-empty, or nil to discard it from the kill ring."
     (vertico-multiform-mode -1))
   (when (bound-and-true-p marginalia-mode)
     (marginalia-mode -1))
-  (global-corfu-mode -1)
+  (when (bound-and-true-p global-corfu-mode)
+    (global-corfu-mode -1))
 
   ;; Restore completion styles
   (when minaid--saved-completion-styles

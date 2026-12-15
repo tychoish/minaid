@@ -76,6 +76,7 @@
   (should (fboundp 'corfu-quick-insert))
   (let ((marginalia-mode-hook (remq #'nerd-icons-completion-marginalia-setup
                                      (copy-sequence marginalia-mode-hook)))
+        (minaid-defer-corfu nil)
         (was-on minaid-mode))
     (unwind-protect
         (progn
@@ -252,6 +253,7 @@
   "Test that enabling and disabling minaid-mode toggles settings symmetrically."
   (let ((marginalia-mode-hook (remq #'nerd-icons-completion-marginalia-setup
                                      (copy-sequence marginalia-mode-hook)))
+        (minaid-defer-corfu nil)
         (was-on minaid-mode))
     (unwind-protect
         (progn
@@ -884,8 +886,10 @@
         (makunbound symbol)))))
 
 (ert-deftest minaid-test/lazy-ui-one-shot-activation ()
-  "Enable Corfu early and activate Vertico, Multiform, and Marginalia lazily."
+  "Defer Corfu, Vertico, Multiform, and Marginalia via one-shot triggers."
   (let ((was-on (bound-and-true-p minaid-mode))
+        (minaid-defer-corfu t)
+        (global-corfu-mode nil)
         (vertico-mode nil)
         (vertico-multiform-mode nil)
         (marginalia-mode nil)
@@ -895,13 +899,21 @@
           (when was-on
             (minaid-mode -1))
           (minaid-mode 1)
-          (should global-corfu-mode)
+          (should-not (bound-and-true-p global-corfu-mode))
+          (should (memq #'minaid--activate-corfu after-change-major-mode-hook))
+          (should (memq #'minaid--activate-corfu pre-command-hook))
           (should-not vertico-mode)
           (should-not vertico-multiform-mode)
           (should-not marginalia-mode)
           (should (eq completing-read-function #'minaid--completing-read-init))
           (should (advice-member-p #'minaid--activate-marginalia 'corfu--in-region))
           (should (memq #'minaid--activate-vertico minibuffer-setup-hook))
+
+          ;; First major-mode change activates Corfu once
+          (run-hooks 'after-change-major-mode-hook)
+          (should global-corfu-mode)
+          (should-not (memq #'minaid--activate-corfu after-change-major-mode-hook))
+          (should-not (memq #'minaid--activate-corfu pre-command-hook))
 
           ;; Corfu activation enables Marginalia once without enabling Vertico
           (cl-letf (((symbol-function 'marginalia-mode)
@@ -925,6 +937,7 @@
           (should vertico-multiform-mode)
           (should-not (advice-member-p #'minaid--activate-vertico-multiform 'vertico--advice)))
       (minaid-mode -1)
+      (should-not (memq #'minaid--activate-corfu after-change-major-mode-hook))
       (should-not (advice-member-p #'minaid--activate-marginalia 'corfu--in-region))
       (should-not (memq #'minaid--activate-vertico minibuffer-setup-hook))
       (when was-on
@@ -939,14 +952,19 @@
         (progn
           (when was-on
             (minaid-mode -1))
-          (let ((vertico-mode nil)
+          (let ((minaid-defer-corfu t)
+                (global-corfu-mode nil)
+                (vertico-mode nil)
                 (vertico-multiform-mode nil)
                 (marginalia-mode nil))
             (minaid-mode 1)
             (should (eq completing-read-function #'minaid--completing-read-init))
+            (should (memq #'minaid--activate-corfu after-change-major-mode-hook))
             (minaid-mode -1)
             (should (eq completing-read-function #'completing-read-default))
             (should-not minaid--saved-completing-read-function)
+            (should-not (memq #'minaid--activate-corfu after-change-major-mode-hook))
+            (should-not (memq #'minaid--activate-corfu pre-command-hook))
             (should-not (advice-member-p #'minaid--activate-marginalia 'corfu--in-region))
             (should-not (memq #'minaid--activate-vertico minibuffer-setup-hook))))
       (when was-on
